@@ -610,6 +610,15 @@ pub(crate) unsafe fn construct(
     // app, and nothing reachable from SDL changes that. The line stays because it costs
     // nothing and states the intent; it is not what keeps the screensaver away.
     SDL_SetHint(c"SDL_VIDEO_ALLOW_SCREENSAVER".as_ptr(), c"0".as_ptr());
+    // webOS 3 (SDL 2.0.4, e.g. an LG B7 on 3.9.2) has no `SDL_webOSCursorVisibility`, so
+    // `hide_cursor` is a no-op there and the Magic Remote pointer stayed on the picture. LG's fork
+    // does carry this hint (`strings libSDL2-2.0.so.0` on 3.9.2): the system hides the pointer after
+    // that many ms without motion and shows it again on the next one. Plain SDL_ShowCursor(0) is
+    // no substitute: it hid the pointer and SDL_ShowCursor(1) never brought it back.
+    if (1..=3).contains(&nj_platform::tv::device::info().major) {
+        SDL_SetHint(c"SDL_WEBOS_CURSOR_SLEEP_TIME".as_ptr(), c"3000".as_ptr());
+        log("cursor: webOS 3 — SDL_WEBOS_CURSOR_SLEEP_TIME=3000");
+    }
     if SDL_Init(SDL_INIT_VIDEO) != 0 {
         log("SDL_Init failed");
         return Err(1);
