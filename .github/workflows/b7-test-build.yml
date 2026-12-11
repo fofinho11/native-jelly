@@ -1,0 +1,35 @@
+name: B7 test build
+
+# Builds the debug flavour (com.sostk.nativejelly.debug, its own tile beside the stable install)
+# on GitHub's free arm64 runner. No secrets needed: telemetry is compiled out.
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    env:
+      RUST_NIGHTLY: nightly-2026-07-02
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned nightly Rust
+        run: |
+          rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rust-src
+          rustup run "$RUST_NIGHTLY" rustc --version
+
+      - id: ndk
+        uses: ./.github/actions/webos-ndk
+
+      - name: Build + package (debug flavour)
+        env:
+          WEBOS_SDK: ${{ steps.ndk.outputs.sdk-dir }}
+        run: |
+          make -j"$(nproc)" FLAVOR=debug
+          make ipk FLAVOR=debug
+          ls -l pkg/*.ipk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nativejelly-b7-debug-ipk
+          path: pkg/*.ipk

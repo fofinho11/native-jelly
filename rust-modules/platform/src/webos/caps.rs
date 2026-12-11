@@ -62,6 +62,14 @@ fn publish(probe: DvProbe, started: Instant, code: Option<i64>, detail: Option<&
     nj_machine::idle::invalidate();
 }
 
+/// A webOS 3 set (LG B7, 3.9.2, m16p) answers `supportDolbyHDRContents` with supported, and takes
+/// a Profile 8.1 Load carrying `DolbyHdrInfo`, but never reports a position: the picture stays
+/// black. Without the node the same stream is an HDR10 base layer (`bl_compat=1`) the set plays,
+/// so there the capability is withheld; Profile 5 is then refused instead of shown black.
+pub fn legacy_buffer_feed_without_dv(capability: DvCapability) -> bool {
+    capability == DvCapability::Supported && (1..=3).contains(&crate::tv::device::info().major)
+}
+
 fn publish_hdr(capability: HdrCapability, stage: &str) {
     crate::devcaps::hdr::publish(capability);
     nj_base::eventlog::log(&format!("webos-caps: key={HDR_KEY} answer={} stage={stage}", capability.label()));
@@ -158,6 +166,16 @@ fn run_transport(started: Instant) {
     }
     match reply {
         Ok(reply) => match parse_dv_reply(&reply) {
+            Ok(capability) if legacy_buffer_feed_without_dv(capability) => publish(
+                DvProbe {
+                    capability: DvCapability::Unsupported,
+                    source: ProbeSource::Failure,
+                    reason: "webos3-buffer-feed",
+                },
+                started,
+                None,
+                Some("configd answered supported; the buffer feed shows no picture with a DolbyHdrInfo node on webOS 3"),
+            ),
             Ok(capability) => publish(
                 DvProbe {
                     capability,

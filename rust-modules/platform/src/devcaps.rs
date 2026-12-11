@@ -906,6 +906,32 @@ pub fn vp9_bit_depth_for(major: u32) -> u32 {
     }
 }
 
+/// Whether `/etc/gst/gstcool.conf`'s decoder ranks say anything about which audio the set decodes.
+/// Not on webOS 1 to 3: a 2017 B7 (webOS 3.9.2, m16p) lists `aac_audiodec`, `ac3_audiodec` and the
+/// rest ranked off, yet decodes AAC, AC-3, E-AC-3 and DTS (LG's own player and a web client play
+/// them there). Reading those ranks withdrew every audio codec, so the server converted the audio
+/// of every title. `major == 0` (unknown) keeps the rule, as before.
+pub fn gst_ranks_describe_audio(major: u32) -> bool {
+    !(1..=3).contains(&major)
+}
+
+/// webOS 1 to 3 publish no `device_codec_capability_config.json`, so [`Caps::assumed`] stands in,
+/// and it has no DTS. LG documents DTS in MKV and AVI on these sets (dropped from 2020 models), so
+/// the 5.1 core is admitted. A set that refuses it anyway takes the open recovery's conversion.
+/// Returns whether anything changed.
+pub fn apply_legacy_webos_audio(caps: &mut Caps, major: u32) -> bool {
+    if !(1..=3).contains(&major) || caps.audio_has("dts") {
+        return false;
+    }
+    if caps.audio.is_empty() {
+        caps.audio = "dts".to_string();
+    } else {
+        caps.audio.push_str(",dts");
+    }
+    caps.audio_channels.insert("dts".into(), DTS_CORE_MAX_CHANNELS);
+    true
+}
+
 /// Read the table once and log what was derived. Called at boot right after `webos::probe`,
 /// before anything can fail; safe when the file does not exist (older/odd firmware → assumed).
 pub fn probe() {
@@ -959,6 +985,10 @@ pub fn probe() {
         }
     };
     let mut caps = caps;
+    let major = crate::tv::device::info().major;
+    if !measured && apply_legacy_webos_audio(&mut caps, major) {
+        nj_base::eventlog::log("devcaps: webOS 3 without a codec table — DTS core admitted (LG documents DTS in MKV through webOS 4)");
+    }
     let ranks = std::fs::read_to_string("/etc/gst/gstcool.conf").unwrap_or_default();
     let dts_restore = dts_restore_active(&ranks);
     #[cfg(feature = "devtriggers")]
@@ -971,7 +1001,15 @@ pub fn probe() {
             if trust_dts_restore { "is trusted for this run" } else { "is not used (unverified for buffer-stream playback)" }
         ));
     }
-    apply_audio_restrictions_with(&mut caps, &crate::tv::device::info().codename, &ranks, trust_dts_restore);
+    let policy_ranks = if gst_ranks_describe_audio(major) {
+        ranks.as_str()
+    } else {
+        nj_base::eventlog::log(&format!(
+            "devcaps: webOS {major} — gstcool.conf decoder ranks ignored (LG decodes audio outside GStreamer here)"
+        ));
+        ""
+    };
+    apply_audio_restrictions_with(&mut caps, &crate::tv::device::info().codename, policy_ranks, trust_dts_restore);
     if apply_dv_first_picture(&mut caps, &crate::tv::device::info().codename) {
         nj_base::eventlog::log("devcaps: dv-first-picture=idr (this firmware's Dolby Vision splitter takes only an IDR first)");
     }
@@ -999,6 +1037,39 @@ pub fn measured() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A B7 (webOS 3.9.2) ranks its audio decoders off in gstcool.conf and still decodes them:
+    /// reading the ranks there withdrew every codec (`audio=` empty, the server converted all audio).
+    #[test]
+    fn webos3_ignores_gst_ranks_and_keeps_audio() {
+        let conf = "[rank]\naac_audiodec=0\nac3_audiodec=0\ndts_audiodec=0\navdec_aac=0\navdec_ac3=0\navdec_eac3=0\navdec_dca=0\n";
+        let mut withdrawn = Caps::assumed();
+        apply_audio_restrictions_with(&mut withdrawn, "", conf, false);
+        assert_eq!(withdrawn.audio, "", "the ranks alone withdraw everything (the reported bug)");
+
+        assert!(!gst_ranks_describe_audio(3));
+        assert!(gst_ranks_describe_audio(4));
+        assert!(gst_ranks_describe_audio(0));
+
+        let mut caps = Caps::assumed();
+        assert!(apply_legacy_webos_audio(&mut caps, 3));
+        apply_audio_restrictions_with(&mut caps, "", "", false);
+        assert_eq!(caps.audio, "aac,ac3,eac3,dts");
+        assert!(caps.audio_supports("dca", 8), "a DTS-HD MA 7.1 source plays its 5.1 core");
+        assert!(caps.audio_supports("eac3", 6));
+    }
+
+    #[test]
+    fn legacy_dts_only_on_webos_1_to_3() {
+        for major in [0, 4, 6, 10] {
+            let mut caps = Caps::assumed();
+            assert!(!apply_legacy_webos_audio(&mut caps, major));
+            assert_eq!(caps, Caps::assumed());
+        }
+        let mut caps = Caps::assumed();
+        assert!(apply_legacy_webos_audio(&mut caps, 3));
+        assert!(!apply_legacy_webos_audio(&mut caps, 3), "idempotent");
+    }
 
     /// The dev set's real file, trimmed but formatting-verbatim (the ` : ` spacing, the license
     /// blurb, the fields nothing consumes): the parser has to survive the platform's own
