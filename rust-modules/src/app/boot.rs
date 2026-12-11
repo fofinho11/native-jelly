@@ -303,6 +303,38 @@ pub(crate) unsafe fn hide_cursor() {
         });
         if let Some(f) = f {
             f(0);
+        } else {
+            // webOS 3 (SDL 2.0.4 without LG's `SDL_webOS*` extensions, e.g. an LG B7 on 3.9.2):
+            // the pointer stayed on the picture for the whole film. Plain SDL's cursor toggle is
+            // the remaining door; `cursor_moved` shows it again on the next pointer motion.
+            if !CURSOR_FALLBACK_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log("cursor: no SDL_webOSCursorVisibility — hiding through SDL_ShowCursor");
+            }
+            SDL_ShowCursor(0);
+            CURSOR_FALLBACK_HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(not(feature = "hostsim"))]
+extern "C" {
+    fn SDL_ShowCursor(toggle: c_int) -> c_int;
+}
+
+/// The pointer was hidden through the `SDL_ShowCursor` fallback and must be shown by us again.
+#[cfg(not(feature = "hostsim"))]
+static CURSOR_FALLBACK_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(feature = "hostsim"))]
+static CURSOR_FALLBACK_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Pointer motion: undo a fallback hide (LG's own visibility call needs nothing, the system shows
+/// its pointer on motion by itself).
+#[inline]
+pub(crate) unsafe fn cursor_moved() {
+    #[cfg(not(feature = "hostsim"))]
+    {
+        if CURSOR_FALLBACK_HIDDEN.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            SDL_ShowCursor(1);
         }
     }
 }

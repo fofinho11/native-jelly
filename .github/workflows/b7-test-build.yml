@@ -2,6 +2,7 @@ name: B7 test build
 
 # Builds the debug flavour (com.sostk.nativejelly.debug, its own tile beside the stable install)
 # on GitHub's free arm64 runner. No secrets needed: telemetry is compiled out.
+# RELEASE=1 drops the on-screen frame counter and the /tmp developer triggers.
 on:
   workflow_dispatch:
 
@@ -25,8 +26,8 @@ jobs:
         env:
           WEBOS_SDK: ${{ steps.ndk.outputs.sdk-dir }}
         run: |
-          make -j"$(nproc)" FLAVOR=debug
-          make ipk FLAVOR=debug
+          make -j"$(nproc)" FLAVOR=debug RELEASE=1
+          make ipk FLAVOR=debug RELEASE=1
           ls -l pkg/*.ipk
 
       - uses: actions/upload-artifact@v4
