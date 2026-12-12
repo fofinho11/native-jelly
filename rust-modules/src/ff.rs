@@ -2387,6 +2387,11 @@ struct AvioState {
     aq: *mut AuQueue,
     off: i64,
     size: i64,
+    /// `seek_cb` answered a seek to (or past) the known size without fetching, so the transport's
+    /// stream is somewhere else and `read_cb` must answer the clean end itself. Any other read at
+    /// the end still asks the transport, which is how a failure there stays an error.
+    /// Ported from Plyn (plyn-tv/plyn#692).
+    parked_at_end: bool,
     /// A callback saw a curl I/O failure during the current enclosing libavformat operation.
     /// FFmpeg may heal it through `seek_cb`; only an operation that still returns failure may
     /// publish it to the player.
@@ -2821,6 +2826,9 @@ extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                 None => &mut unarmed,
             };
             let r = match &mut s.src {
+                // Parked at the end by `seek_cb`: the clean end, without asking a transport whose
+                // stream sits elsewhere.
+                _ if s.parked_at_end => 0,
                 Src::Socket { hs, .. } => nj_net::stream::http_read_until(
                     *hs,
                     dst as *mut c_uchar,
@@ -2996,6 +3004,20 @@ extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
         if target < 0 {
             return -1;
         }
+        // **A seek to the end is a position, not a request** (Plyn #692). libavformat restores an
+        // `avio_tell` taken at EOF this way — `mov_read_chapters` does it after reading a chapter
+        // track, and a moov-at-end MP4 leaves the AVIO at exactly the size — and the only answer
+        // a server can give `Range: bytes=<size>-` is 416. Reopening for it closed the live
+        // stream and failed, and the player sat at t=0. Nothing here is fetched, so nothing is
+        // closed; `read_cb` answers EOF while `parked_at_end`, and the next seek into the file
+        // reopens as it always has. An unsized source has no end to compare with and still asks.
+        if s.size >= 0 && target >= s.size {
+            s.off = target;
+            s.io_failed = false;
+            s.parked_at_end = true;
+            return target;
+        }
+        s.parked_at_end = false;
         let aq = s.aq;
         let sized = s.size > 0;
         let mut hopped_to_tls = None;
@@ -5007,6 +5029,7 @@ unsafe fn hls_input(
             off: 0,
             size,
             io_failed: false,
+            parked_at_end: false,
             body_active_us: 0,
             body_bytes: 0,
             first_byte_at: None,
@@ -9421,6 +9444,7 @@ pub(crate) fn demux(
                     off: 0,
                     size,
                     io_failed: false,
+            parked_at_end: false,
                     body_active_us: 0,
                     body_bytes: 0,
                     first_byte_at: None,

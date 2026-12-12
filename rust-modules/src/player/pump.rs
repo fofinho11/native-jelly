@@ -2655,7 +2655,7 @@ mod native_seek_pump_tests {
         assert_eq!(reloads(), vec![TARGET_NS]);
 
         // The reload starts a NEW session in the same playback: it must not re-offer the Seek.
-        let mode = super::super::engine::session_seek_mode(true, crate::player::VP_EXPORTED, None);
+        let mode = super::super::engine::session_seek_mode(true, false, crate::player::VP_EXPORTED, None);
         assert_eq!(mode, SeekMode::Reload, "the downgrade survives reload_at");
         crate::player::set_seek_mode(mode);
         // Stand in for the reload's new Engine.

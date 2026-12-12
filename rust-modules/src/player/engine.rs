@@ -2002,12 +2002,11 @@ fn start_bufferfeed_inner(
     // about the TV, so it is re-selected here for every session. Placed HERE rather than at the
     // top of this function on purpose: the `engine_is_live` no-op return above must NOT re-select,
     // or a stray PLAY landing mid-session would cancel a downgrade that is still needed.
-    let layout_known = inplace_layout_known(
-        nj_platform::tv::device::info().major,
-        sink().feed_abi_is_cow(),
-    );
-    let mode = session_seek_mode(layout_known, sink().window_mode(), dev_seek_mode());
-    log(&format!("seek mode: {mode:?} (layout_known={layout_known})"));
+    let major = nj_platform::tv::device::info().major;
+    let layout_known = inplace_layout_known(major, sink().feed_abi_is_cow());
+    let old_abi_seek = old_abi_seek_tested(major);
+    let mode = session_seek_mode(layout_known, old_abi_seek, sink().window_mode(), dev_seek_mode());
+    log(&format!("seek mode: {mode:?} (layout_known={layout_known} old_abi_seek={old_abi_seek})"));
     super::set_seek_mode(mode);
     pa.install(eng);
     native_start.commit();
@@ -3687,8 +3686,23 @@ fn inplace_layout_known(major: u32, feed_abi_is_cow: bool) -> bool {
 /// [`select_seek_mode`] for a session that is starting: a `NativeSeek` this playback already had
 /// REFUSED stays `Reload` (the latch `feed_stream` sets, which `reload_at` preserves and a fresh
 /// play clears), instead of paying reopen + keyframe + refused `Seek` + full `Load` on every seek.
-pub(super) fn session_seek_mode(layout_known: bool, window_mode: c_int, dev: Option<SeekMode>) -> SeekMode {
-    match select_seek_mode(layout_known, window_mode, dev) {
+/// **Is LG's public `Seek` device-tested where the private layout is not known?** Only on a KNOWN
+/// webOS 3 release. Ported from Plyn (plyn-tv/plyn#1038): 80 seeks through `Seek` on an
+/// OLED55B7V-Z (3.9.3) all returned 1, with no reload, BufferFull or stuck-seek retry, and playback
+/// ran 101-197 s past single seeks. `Seek` takes a `const char*`, so its symbol and calling
+/// convention are the same on the COW and cxx11 ABIs. webOS 2, an old-ABI 4.x build and an unknown
+/// release (`major == 0`) keep reloading.
+fn old_abi_seek_tested(major: u32) -> bool {
+    major == 3
+}
+
+pub(super) fn session_seek_mode(
+    layout_known: bool,
+    old_abi_seek: bool,
+    window_mode: c_int,
+    dev: Option<SeekMode>,
+) -> SeekMode {
+    match select_seek_mode(layout_known, old_abi_seek, window_mode, dev) {
         SeekMode::NativeSeek if super::native_seek_refused() => SeekMode::Reload,
         mode => mode,
     }
@@ -3714,11 +3728,22 @@ pub(super) fn session_seek_mode(layout_known: bool, window_mode: c_int, dev: Opt
 ///   before #578, because that Feed says the library is 4.x or later.
 /// `dev` is the `nativejelly-seekmode` dev trigger and wins when present, so a webOS 4.5 set can
 /// exercise `NativeSeek`.
-pub(super) fn select_seek_mode(layout_known: bool, window_mode: c_int, dev: Option<SeekMode>) -> SeekMode {
+/// - A layout-unknown library on the ACB plane in a KNOWN webOS 3 release
+///   ([`old_abi_seek_tested`]) -> [`SeekMode::NativeSeek`] too, with webOS 5+'s nets: a refused
+///   `Seek` drops the playback to `Reload` (`native_seek_refused`), and a seek that does not anchor
+///   within `SEEK_STUCK_MS` is retried, then reloaded.
+pub(super) fn select_seek_mode(
+    layout_known: bool,
+    old_abi_seek: bool,
+    window_mode: c_int,
+    dev: Option<SeekMode>,
+) -> SeekMode {
     if let Some(forced) = dev {
         return forced;
     }
     if window_mode == super::VP_EXPORTED {
+        SeekMode::NativeSeek
+    } else if old_abi_seek && window_mode == super::VP_ACB {
         SeekMode::NativeSeek
     } else if layout_known {
         SeekMode::Segment
@@ -6622,13 +6647,30 @@ mod native_seek_tests {
         feed_both_lanes(&mt, eng);
     }
 
+    /// The mode a set on release `major` (old-ABI Feed when `cow`) gets from a window of kind
+    /// `window_mode`, composed from the same facts `start_bufferfeed_inner` composes.
+    fn mode_for(major: u32, cow: bool, window_mode: c_int) -> SeekMode {
+        select_seek_mode(inplace_layout_known(major, cow), old_abi_seek_tested(major), window_mode, None)
+    }
+
+    /// A webOS 3 playback whose `Seek` was refused stays on the reload path; a fresh play clears it.
+    #[test]
+    fn a_refused_seek_on_webos3_keeps_the_playback_on_reload() {
+        let _serial = nj_base::testlock::serial();
+        let webos3 = || session_seek_mode(inplace_layout_known(3, true), old_abi_seek_tested(3), crate::player::VP_ACB, None);
+        crate::player::set_native_seek_refused(true);
+        assert_eq!(webos3(), SeekMode::Reload, "the downgrade survives reload_at");
+        crate::player::set_native_seek_refused(false);
+        assert_eq!(webos3(), SeekMode::NativeSeek, "a fresh play offers Seek again");
+    }
+
     #[test]
     fn a_webos5_session_seeks_natively_and_never_reloads() {
         let _serial = nj_base::testlock::serial();
         let _restore = arm(None);
         let sink_mode = sink().window_mode();
         assert_eq!(sink_mode, crate::player::VP_EXPORTED, "PRECONDITION: the armed host sink is the webOS 5+ one");
-        let mode = select_seek_mode(inplace_layout_known(5, false), sink_mode, None);
+        let mode = mode_for(5, false, sink_mode);
         assert_eq!(mode, SeekMode::NativeSeek, "VP_EXPORTED selects LG's public Seek");
         assert!(
             !crate::player::pump::seek_reloads(mode),
@@ -6638,10 +6680,15 @@ mod native_seek_tests {
 
     #[test]
     fn the_other_firmwares_keep_their_modes() {
-        assert_eq!(select_seek_mode(true, crate::player::VP_ACB, None), SeekMode::Segment, "webOS 4.x is unchanged");
-        assert_eq!(select_seek_mode(false, crate::player::VP_ACB, None), SeekMode::Reload, "the old ABI reloads, as before");
-        assert_eq!(select_seek_mode(false, crate::player::VP_NONE, None), SeekMode::Reload);
-        assert_eq!(select_seek_mode(true, crate::player::VP_ACB, Some(SeekMode::NativeSeek)), SeekMode::NativeSeek, "the dev trigger wins");
+        use crate::player::{VP_ACB, VP_EXPORTED, VP_NONE};
+        assert_eq!(mode_for(4, false, VP_ACB), SeekMode::Segment, "webOS 4.x is unchanged");
+        assert_eq!(mode_for(5, false, VP_EXPORTED), SeekMode::NativeSeek, "webOS 5+ is unchanged");
+        assert_eq!(mode_for(3, true, VP_ACB), SeekMode::NativeSeek, "webOS 3 (COW Feed) uses LG's public Seek");
+        assert_eq!(mode_for(2, true, VP_ACB), SeekMode::Reload, "webOS 2 is untested and reloads");
+        assert_eq!(mode_for(4, true, VP_ACB), SeekMode::Reload, "an old-ABI 4.x build is untested and reloads");
+        assert_eq!(mode_for(0, true, VP_ACB), SeekMode::Reload, "an unknown release with the old ABI reloads");
+        assert_eq!(mode_for(3, true, VP_NONE), SeekMode::Reload, "no video plane, nothing to seek in place");
+        assert_eq!(select_seek_mode(true, false, VP_ACB, Some(SeekMode::NativeSeek)), SeekMode::NativeSeek, "the dev trigger wins");
         assert!(crate::player::pump::seek_reloads(SeekMode::Reload));
         assert!(!crate::player::pump::seek_reloads(SeekMode::Segment));
         assert!(!crate::player::pump::seek_reloads(SeekMode::NativeSeek));
